@@ -74,7 +74,7 @@ def is_model_available(model_path: Union[str, Path, None] = None) -> bool:
 
 def run_poaching_detection(
     image: Union[str, Path, bytes],
-    confidence: float = 0.25,
+    confidence: float = 0.10,
     model_path: Union[str, Path, None] = None,
 ) -> tuple[list[str], float]:
     """
@@ -82,7 +82,7 @@ def run_poaching_detection(
 
     Args:
         image: Image as file path (str/Path), bytes, or PIL Image.
-        confidence: Min confidence (0–1); detections below are dropped. Use 0.25 to match Colab.
+        confidence: Min confidence (0–1); detections below are dropped.
         model_path: Override path to .pt model.
 
     Returns:
@@ -91,28 +91,44 @@ def run_poaching_detection(
     """
     model = get_model(model_path)
 
+    # Log model classes on first run
+    if hasattr(model, "names"):
+        logger.info("Poaching model classes: %s", model.names)
+
     source = image
     if isinstance(image, bytes):
         from PIL import Image
 
         source = Image.open(io.BytesIO(image)).convert("RGB")
+        logger.info("Image loaded from bytes, size=%s", source.size)
 
-    results = model.predict(source=source, conf=confidence, save=False, verbose=False)
+    logger.info("Running poaching detection with conf=%.3f", confidence)
+    results = model.predict(source=source, conf=confidence, save=False, verbose=True)
 
     detected_names: list[str] = []
     max_conf_pct = 0.0
 
     if not results or len(results) == 0:
-        logger.info("Poaching detection: no results returned by model")
+        logger.warning("Poaching detection: no results returned by model")
         return detected_names, max_conf_pct
 
     result = results[0]
+    logger.info("Raw result boxes count: %d", len(result.boxes.xyxy) if result.boxes is not None else 0)
+
     if result.boxes is None or len(result.boxes.xyxy) == 0:
-        logger.info("Poaching detection: no bounding boxes detected (conf threshold=%.2f)", confidence)
+        logger.warning("Poaching detection: no bounding boxes detected (conf threshold=%.2f)", confidence)
         return detected_names, max_conf_pct
 
     conf = result.boxes.conf.cpu().numpy()
     cls_ids = result.boxes.cls.cpu().numpy().astype(int)
+
+    # Log every single detection for debugging
+    for i in range(len(conf)):
+        cls_id = int(cls_ids[i])
+        name = result.names.get(cls_id, f"class_{cls_id}")
+        c = float(conf[i]) * 100.0
+        bbox = result.boxes.xyxy[i].cpu().numpy().tolist()
+        logger.info("  Detection #%d: class=%s (id=%d), conf=%.1f%%, bbox=%s", i, name, cls_id, c, bbox)
 
     seen: set[str] = set()
     for i in range(len(conf)):
@@ -126,10 +142,11 @@ def run_poaching_detection(
             max_conf_pct = c
 
     logger.info(
-        "Poaching detection: detected=%s, max_conf=%.1f%% (conf_threshold=%.2f)",
+        "Poaching detection RESULT: detected=%s, max_conf=%.1f%% (conf_threshold=%.2f)",
         detected_names,
         max_conf_pct,
         confidence,
     )
 
     return detected_names, round(max_conf_pct, 1)
+

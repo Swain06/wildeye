@@ -23,7 +23,7 @@ import { ResultsCard } from '@/components/shared/ResultsCard';
 import { LoadingSpinner } from '@/components/shared/LoadingSpinner';
 import { AlertBadge } from '@/components/shared/AlertBadge';
 import { predictFireRisk, predictFireRiskFromImage, listFireHotspots } from '@/lib/api';
-import { FileUpload } from '@/components/shared/FileUpload';
+import { ImageInputWithCamera } from '@/components/shared/ImageInputWithCamera';
 import { toast } from '@/hooks/use-toast';
 import type { FirePrediction, FireHotspot } from '@/types';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, Area, AreaChart } from 'recharts';
@@ -322,7 +322,7 @@ export function FirePrediction() {
 
                   <div className="border-t pt-5">
                     <p className="text-sm font-medium mb-3 text-muted-foreground">Or predict from image (CNN model)</p>
-                    <FileUpload
+                    <ImageInputWithCamera
                       onFileSelect={setImageFile}
                       label="Upload forest/satellite image"
                       description="Uses WildfirePrediction.pth"
@@ -374,9 +374,9 @@ export function FirePrediction() {
                         <div className="h-3 w-full rounded-full bg-muted overflow-hidden">
                           <div
                             className={`h-full rounded-full progress-bar-animated ${result.probability > 0.7 ? 'bg-destructive'
-                                : result.probability > 0.5 ? 'bg-accent'
-                                  : result.probability > 0.3 ? 'bg-warning'
-                                    : 'bg-success'
+                              : result.probability > 0.5 ? 'bg-accent'
+                                : result.probability > 0.3 ? 'bg-warning'
+                                  : 'bg-success'
                               }`}
                             style={{ width: `${result.probability * 100}%` }}
                           />
@@ -509,10 +509,10 @@ export function FirePrediction() {
                     <Card
                       key={hotspot.id}
                       className={`card-hover-fire transition-all overflow-hidden ${hotspot.riskLevel === 'Critical'
-                          ? 'border-destructive/40 bg-destructive/5'
-                          : hotspot.riskLevel === 'High'
-                            ? 'border-accent/40 bg-accent/5'
-                            : 'border-border/60'
+                        ? 'border-destructive/40 bg-destructive/5'
+                        : hotspot.riskLevel === 'High'
+                          ? 'border-accent/40 bg-accent/5'
+                          : 'border-border/60'
                         }`}
                     >
                       <div className={`h-0.5 ${hotspot.riskLevel === 'Critical' ? 'bg-destructive' : hotspot.riskLevel === 'High' ? 'bg-accent' : hotspot.riskLevel === 'Medium' ? 'bg-warning' : 'bg-success'}`} />

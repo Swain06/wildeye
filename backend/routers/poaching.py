@@ -1,20 +1,24 @@
-"""Poaching detection API: analyze image with YOLO, list/update alerts in MongoDB."""
+"""Poaching detection API: upload image, run YOLO poaching model, list/manage alerts."""
 
-from datetime import datetime
+import logging
+from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from motor.motor_asyncio import AsyncIOMotorDatabase
-from pymongo import ReturnDocument
 
-from pydantic import BaseModel
-
-from detection.poaching_detector import run_poaching_detection
+from detection.poaching_detector import run_poaching_detection, is_model_available
 from detection.schemas import Location, PoachingAlert, PoachingStatus
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/poaching", tags=["Poaching Detection"])
 
 COLLECTION = "poaching_alerts"
+
+# Always run YOLO at this threshold — low so we catch everything.
+# The frontend's "confidence threshold" only controls when isSuspicious=True.
+YOLO_DETECTION_CONF = 0.10
 
 
 def get_db(request: Request) -> AsyncIOMotorDatabase:
@@ -24,72 +28,91 @@ def get_db(request: Request) -> AsyncIOMotorDatabase:
     return db
 
 
+@router.get("/model-info")
+async def get_model_info():
+    """Return info about the loaded poaching detection model (debug endpoint)."""
+    from detection.poaching_detector import get_model, is_model_available
+    if not is_model_available():
+        return {"error": "Model not found"}
+    try:
+        model = get_model()
+        return {
+            "task": model.task,
+            "num_classes": len(model.names),
+            "class_names": model.names,
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
 @router.post("/analyze", response_model=PoachingAlert)
-async def analyze_poaching(
+async def create_poaching_analysis(
     db: Annotated[AsyncIOMotorDatabase, Depends(get_db)],
-    image: Annotated[UploadFile, File(description="Surveillance / camera trap image")],
+    image: Annotated[UploadFile, File(description="Surveillance image")],
     location_name: Annotated[str | None, Form()] = None,
     lat: Annotated[float | None, Form()] = None,
     lon: Annotated[float | None, Form()] = None,
     confidence: Annotated[float | None, Form()] = None,
 ):
     """Upload an image, run poaching detection (YOLO), save alert to MongoDB, return result."""
+    if not is_model_available():
+        raise HTTPException(
+            status_code=503,
+            detail="Poaching detection model not found. Place PoachingDetection.pt in backend/trained_models/",
+        )
+
     location = Location(
         lat=lat if lat is not None else 0.0,
         lon=lon if lon is not None else 0.0,
         name=location_name or "Unknown",
     )
-    # YOLO detection threshold: use 0.25 (same as Colab) so we get all detections.
-    # Form "confidence" is the alert threshold (e.g. 75%) — only treat as "alert sent" when max_conf >= that.
-    yolo_conf = 0.25
-    alert_threshold_pct = confidence if confidence is not None else 0.0
     contents = await image.read()
 
-    detected_objects, max_conf_pct = run_poaching_detection(
+    # Always run YOLO at a low threshold to catch all objects
+    detected_objects, max_conf = run_poaching_detection(
         image=contents,
-        confidence=yolo_conf,
+        confidence=YOLO_DETECTION_CONF,
     )
 
+    logger.info("Poaching analysis: detected=%s, max_conf=%.1f%%", detected_objects, max_conf)
+
+    now = datetime.now(timezone.utc)
     is_suspicious = len(detected_objects) > 0
-    # Only mark "alert sent" if confidence meets the user's threshold (e.g. 75%)
-    alert_sent = is_suspicious and (alert_threshold_pct <= 0 or max_conf_pct >= alert_threshold_pct)
-    now_iso = datetime.utcnow().isoformat() + "Z"
-    alert_id = f"PA-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
 
     alert = PoachingAlert(
-        id=alert_id,
+        id=f"POA-{now.strftime('%Y%m%d%H%M%S')}-{hash(now.isoformat()) % 10000:04d}",
         isSuspicious=is_suspicious,
-        confidence=max_conf_pct if is_suspicious else 0.0,
-        alertSent=alert_sent,
+        confidence=max_conf,
+        alertSent=False,
         detectedObjects=detected_objects,
         status="Pending",
-        timestamp=now_iso,
+        timestamp=now.isoformat().replace("+00:00", "Z"),
         location=location,
         imageUrl=None,
     )
 
-    doc = alert.model_dump()
-    await db[COLLECTION].insert_one(doc)
+    await db[COLLECTION].insert_one(alert.model_dump())
+
     return alert
 
 
 @router.get("/alerts", response_model=dict)
 async def list_poaching_alerts(
     db: Annotated[AsyncIOMotorDatabase, Depends(get_db)],
-    status: Annotated[str | None, Query(description="Filter by status; 'All' or omit for no filter")] = None,
-    search: Annotated[str | None, Query(description="Search in alert ID and location name")] = None,
+    status: Annotated[str | None, Query(description="Filter by status")] = None,
+    search: Annotated[str | None, Query(description="Search in location name or detected objects")] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
     """List poaching alerts with optional status and text search, paginated."""
     filter_query: dict = {}
-    if status and status != "All":
-        filter_query["status"] = status
+    if status and status.strip():
+        filter_query["status"] = status.strip()
     if search and search.strip():
-        strip = search.strip()
+        s = search.strip()
         filter_query["$or"] = [
-            {"id": {"$regex": strip, "$options": "i"}},
-            {"location.name": {"$regex": strip, "$options": "i"}},
+            {"location.name": {"$regex": s, "$options": "i"}},
+            {"detectedObjects": {"$regex": s, "$options": "i"}},
         ]
 
     cursor = db[COLLECTION].find(filter_query).sort("timestamp", -1).skip(offset).limit(limit)
@@ -102,23 +125,28 @@ async def list_poaching_alerts(
     return {"items": items, "total": total}
 
 
-class UpdateAlertStatusBody(BaseModel):
-    status: PoachingStatus
-
-
 @router.patch("/alerts/{alert_id}", response_model=PoachingAlert)
 async def update_poaching_alert_status(
     db: Annotated[AsyncIOMotorDatabase, Depends(get_db)],
     alert_id: str,
-    body: UpdateAlertStatusBody,
+    body: dict,
 ):
-    """Update a poaching alert's status (e.g. Pending → Reviewed, Confirmed, False Positive)."""
+    """Update the status of a poaching alert."""
+    new_status = body.get("status")
+    valid_statuses = ["Pending", "Reviewed", "Confirmed", "False Positive"]
+    if new_status not in valid_statuses:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid status. Must be one of: {valid_statuses}",
+        )
+
     result = await db[COLLECTION].find_one_and_update(
         {"id": alert_id},
-        {"$set": {"status": body.status}},
-        return_document=ReturnDocument.AFTER,
+        {"$set": {"status": new_status}},
+        return_document=True,
     )
     if not result:
-        raise HTTPException(status_code=404, detail="Alert not found")
+        raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found")
+
     result.pop("_id", None)
     return PoachingAlert(**result)
