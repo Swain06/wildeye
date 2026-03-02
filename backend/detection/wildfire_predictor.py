@@ -115,9 +115,74 @@ def is_model_available(model_path: Union[str, Path, None] = None) -> bool:
     return _resolve_model_path(model_path).exists()
 
 
+def _heuristic_predict(pil_img) -> tuple[bool, float]:
+    """
+    Detect wildfire risk from an image using visual color heuristics.
+
+    Analyses fire-colored pixels (red/orange/yellow flames), smoke (grey
+    desaturated regions), and atmospheric glow to produce a 0-1 risk score.
+    Used as fallback when the CNN model file is not available.
+    """
+    import numpy as np
+
+    img = pil_img.convert("RGB").resize((256, 256))
+    arr = np.array(img, dtype=np.float32)  # (256, 256, 3)
+    R, G, B = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    total = R.size
+
+    # -- Fire / flame pixels (red-orange, R > G > B) --------------------------
+    fire_mask = (R > 160) & (G > 60) & (B < 100) & (R > G) & (G > B) & ((R - B) > 80)
+    fire_ratio = float(fire_mask.sum()) / total
+
+    # -- Orange / ember pixels ------------------------------------------------
+    orange_mask = (R > 200) & (G > 100) & (G < 180) & (B < 80)
+    orange_ratio = float(orange_mask.sum()) / total
+
+    # -- Atmospheric orange/red glow ------------------------------------------
+    glow_mask = (R > 180) & (G > 80) & (G < 200) & (B < 120) & (R > G + 30)
+    glow_ratio = float(glow_mask.sum()) / total
+
+    # -- Smoke detection (grey, mid-brightness, low saturation) ---------------
+    brightness = (R + G + B) / 3.0
+    max_c = np.maximum(np.maximum(R, G), B)
+    min_c = np.minimum(np.minimum(R, G), B)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        saturation = np.where(max_c > 0, (max_c - min_c) / max_c, 0.0)
+    smoke_mask = (saturation < 0.25) & (brightness > 100) & (brightness < 230)
+    smoke_ratio = float(smoke_mask.sum()) / total
+
+    # -- Burn scar (dark brownish charred areas) ------------------------------
+    burn_mask = (brightness < 80) & (R > G) & (R > B) & ((R - B) > 10)
+    burn_ratio = float(burn_mask.sum()) / total
+
+    # -- Weighted score -------------------------------------------------------
+    score = (
+        min(fire_ratio * 8.0, 0.55) +
+        min(orange_ratio * 5.0, 0.35) +
+        min(glow_ratio * 3.0, 0.25) +
+        min(smoke_ratio * 0.8, 0.20) +
+        min(burn_ratio * 1.5, 0.15)
+    )
+    # Fire + smoke together increases confidence
+    if fire_ratio > 0.02 and smoke_ratio > 0.05:
+        score *= 1.15
+
+    probability = float(min(1.0, max(0.0, score)))
+    logger.info(
+        "Heuristic wildfire — fire=%.3f orange=%.3f glow=%.3f smoke=%.3f burn=%.3f → prob=%.3f",
+        fire_ratio, orange_ratio, glow_ratio, smoke_ratio, burn_ratio, probability,
+    )
+    has_risk = probability >= 0.35
+    return has_risk, probability
+
+
+
 def predict_from_image(image: Union[str, Path, bytes]) -> tuple[bool, float]:
     """
-    Classify image as wildfire risk or not using the CNN.
+    Classify image as wildfire risk or not.
+
+    Uses the CNN (WildfirePrediction.pth) when available; falls back to
+    visual heuristic analysis (fire/smoke color detection) otherwise.
 
     Args:
         image: Image as file path (str/Path) or bytes.
@@ -128,22 +193,33 @@ def predict_from_image(image: Union[str, Path, bytes]) -> tuple[bool, float]:
     """
     from PIL import Image
 
-    model = get_model()
-    transform = _get_transform()
-    device = _get_device()
-
+    # Load PIL image first (needed for both paths)
     if isinstance(image, bytes):
         pil_img = Image.open(io.BytesIO(image)).convert("RGB")
     else:
         pil_img = Image.open(image).convert("RGB")
 
-    tensor = transform(pil_img).unsqueeze(0).to(device)
+    # -- Try CNN model first --------------------------------------------------
+    if is_model_available():
+        try:
+            model = get_model()
+            transform = _get_transform()
+            device = _get_device()
 
-    with torch.no_grad():
-        logits = model(tensor)
-        probs = torch.softmax(logits, dim=1)
-        prob_wildfire = float(probs[0, 1])
-        predicted = 1 if prob_wildfire >= 0.5 else 0
+            tensor = transform(pil_img).unsqueeze(0).to(device)
 
-    has_risk = predicted == 1
-    return has_risk, prob_wildfire
+            with torch.no_grad():
+                logits = model(tensor)
+                probs = torch.softmax(logits, dim=1)
+                prob_wildfire = float(probs[0, 1])
+                predicted = 1 if prob_wildfire >= 0.5 else 0
+
+            has_risk = predicted == 1
+            logger.info("CNN prediction: has_risk=%s probability=%.4f", has_risk, prob_wildfire)
+            return has_risk, prob_wildfire
+        except Exception as exc:
+            logger.warning("CNN model failed (%s) — falling back to heuristic.", exc)
+
+    # -- Visual heuristic fallback (no .pth required) -------------------------
+    logger.info("WildfirePrediction.pth not found — using visual heuristic fallback.")
+    return _heuristic_predict(pil_img)

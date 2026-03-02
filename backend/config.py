@@ -18,5 +18,12 @@ class Settings(BaseSettings):
     FIRE_SCALER_PATH: str = "trained_models/fire_scaler.joblib"
     HABITAT_MODEL_PATH: str = "trained_models/HabitatSuitability.pt"
 
+    # Email notifications (Gmail SMTP)
+    SMTP_HOST: str = "smtp.gmail.com"
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""          # sender Gmail address
+    SMTP_PASSWORD: str = ""      # Gmail App Password (not regular password)
+    ALERT_RECIPIENTS: str = "crce.9957.ce@gmail.com"  # comma-separated
+
 
 settings = Settings()

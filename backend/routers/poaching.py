@@ -1,6 +1,7 @@
 """Poaching detection API: upload image, run YOLO poaching model, list/manage alerts."""
 
 import logging
+import threading
 from datetime import datetime, timezone
 from typing import Annotated
 
@@ -8,6 +9,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from detection.poaching_detector import run_poaching_detection, is_model_available
+from detection.notification_service import send_poaching_alert_email
 from detection.schemas import Location, PoachingAlert, PoachingStatus
 
 logger = logging.getLogger(__name__)
@@ -67,6 +69,7 @@ async def create_poaching_analysis(
         name=location_name or "Unknown",
     )
     contents = await image.read()
+    image_filename = image.filename or "captured_image.jpg"
 
     # Always run YOLO at a low threshold to catch all objects
     detected_objects, max_conf = run_poaching_detection(
@@ -92,6 +95,38 @@ async def create_poaching_analysis(
     )
 
     await db[COLLECTION].insert_one(alert.model_dump())
+
+    # Send email notification in background if suspicious
+    if is_suspicious:
+        alert_dict = alert.model_dump()
+        _image_bytes = contents          # captured image to attach
+        _image_filename = image_filename
+
+        def _send_email():
+            sent = send_poaching_alert_email(
+                alert_dict,
+                image_bytes=_image_bytes,
+                image_filename=_image_filename,
+            )
+            if sent:
+                # Mark alertSent=True in DB (fire-and-forget)
+                import asyncio
+                from motor.motor_asyncio import AsyncIOMotorClient
+                from config import settings as _s
+
+                async def _update():
+                    client = AsyncIOMotorClient(_s.MONGODB_URI)
+                    _db = client[_s.MONGODB_DB]
+                    await _db[COLLECTION].update_one(
+                        {"id": alert_dict["id"]},
+                        {"$set": {"alertSent": True}},
+                    )
+                    client.close()
+
+                asyncio.run(_update())
+
+        threading.Thread(target=_send_email, daemon=True).start()
+        logger.info("Email notification queued for alert %s (image_attached=%s)", alert.id, bool(contents))
 
     return alert
 
